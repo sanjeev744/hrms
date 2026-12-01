@@ -52,6 +52,11 @@ enum LeaveDayType {
   SHORT_LEAVE
 }
 
+enum SaturdayWorkGroup {
+  GROUP_A
+  GROUP_B
+}
+
 enum LeavePolicyStatus {
   DRAFT
   ACTIVE
@@ -151,6 +156,8 @@ model User {
   leavePolicyAudits    LeavePolicyAuditLog[]
   employeeStatusChanges   EmployeeStatusHistory[]
   assetConfigurationUpgrades AssetConfigurationUpgrade[]
+  saturdayAssignmentsCreated EmployeeSaturdayAssignment[] @relation("SaturdayAssignmentAuthor")
+  saturdayOverridesCreated   SaturdayDayOverride[]        @relation("SaturdayOverrideAuthor")
 
   @@index([roleId])
   @@index([isActive])
@@ -262,6 +269,8 @@ model Employee {
   sandwichLeaves    SandwichLeaveRecord[]
   workFromHomeDays  WorkFromHomeRecord[]
   statusHistory     EmployeeStatusHistory[]
+  saturdayAssignment EmployeeSaturdayAssignment?
+  saturdayOverrides  SaturdayDayOverride[]
 
   @@index([departmentId])
   @@index([designationId])
@@ -680,6 +689,43 @@ model ShortLeaveRecord {
   @@index([employeeId, date])
   @@index([status])
   @@map("short_leave_records")
+}
+
+/// Persistent Group A / Group B assignment for alternate Saturday rotation.
+model EmployeeSaturdayAssignment {
+  id           Int               @id @default(autoincrement())
+  employeeId   Int               @unique @map("employee_id")
+  group        SaturdayWorkGroup
+  effectiveFrom DateTime         @default(now()) @map("effective_from") @db.Date
+  notes        String?           @db.VarChar(255)
+  assignedById Int?              @map("assigned_by_id")
+  createdAt    DateTime          @default(now()) @map("created_at")
+  updatedAt    DateTime          @updatedAt @map("updated_at")
+
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  assignedBy User?    @relation("SaturdayAssignmentAuthor", fields: [assignedById], references: [id])
+
+  @@index([group])
+  @@map("employee_saturday_assignments")
+}
+
+/// One-off Saturday working/holiday override; does not change the rotation cycle.
+model SaturdayDayOverride {
+  id           Int      @id @default(autoincrement())
+  employeeId   Int      @map("employee_id")
+  date         DateTime @db.Date
+  isWorking    Boolean  @map("is_working")
+  reason       String?  @db.VarChar(255)
+  createdById  Int?     @map("created_by_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  employee  Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  createdBy User?    @relation("SaturdayOverrideAuthor", fields: [createdById], references: [id])
+
+  @@unique([employeeId, date])
+  @@index([date])
+  @@map("saturday_day_overrides")
 }
 
 model LateArrivalRecord {

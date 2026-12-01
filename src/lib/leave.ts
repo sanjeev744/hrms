@@ -1,15 +1,18 @@
 import { prisma } from "./prisma";
-import { parseDateInput, toDateOnly } from "./utils";
-import { getCompanySettings } from "./settings";
+import { parseDateInput, toDateOnly, toDateKey } from "./utils";
 import { eachDayOfInterval } from "date-fns";
-import { isWeeklyOffDay } from "./working-days";
 import { getPolicyRules, type LeavePolicyRules } from "./leave-policy";
+import {
+  loadSaturdayScheduleContext,
+  resolveEmployeeWeeklyOff,
+} from "./saturday-schedule";
 
 export type CountLeaveDaysOptions = {
   sandwichMode?: boolean;
   includeWeeklyOffs?: boolean;
   includeHolidays?: boolean;
   rules?: LeavePolicyRules;
+  employeeId?: number | null;
 };
 
 export async function countLeaveDays(
@@ -31,19 +34,24 @@ export async function countLeaveDays(
   const includeHolidays =
     options?.includeHolidays ?? (sandwichMode && rules.sandwich.countHolidays);
 
-  const settings = await getCompanySettings();
+  const employeeId = options?.employeeId ?? null;
+  const scheduleCtx = await loadSaturdayScheduleContext(
+    employeeId ? [employeeId] : [],
+    startDate,
+    endDate
+  );
   const holidays = await prisma.holiday.findMany({
     where: {
       date: { gte: toDateOnly(startDate), lte: toDateOnly(endDate) },
     },
   });
-  const holidaySet = new Set(holidays.map((h) => h.date.toISOString().slice(0, 10)));
+  const holidaySet = new Set(holidays.map((h) => toDateKey(h.date)));
 
   const days = eachDayOfInterval({ start: startDate, end: endDate });
   let count = 0;
   for (const day of days) {
-    const key = day.toISOString().slice(0, 10);
-    const weeklyOff = isWeeklyOffDay(day, settings);
+    const key = toDateKey(day);
+    const weeklyOff = resolveEmployeeWeeklyOff(day, employeeId, scheduleCtx).isWeeklyOff;
     const holiday = holidaySet.has(key);
 
     if (weeklyOff) {
@@ -63,12 +71,14 @@ export async function countLeaveDays(
 export async function countWorkingLeaveDays(
   startDate: Date,
   endDate: Date,
-  dayType: "FULL_DAY" | "HALF_DAY" | "SHORT_LEAVE"
+  dayType: "FULL_DAY" | "HALF_DAY" | "SHORT_LEAVE",
+  employeeId?: number | null
 ) {
   return countLeaveDays(startDate, endDate, dayType, {
     sandwichMode: false,
     includeWeeklyOffs: false,
     includeHolidays: false,
+    employeeId,
   });
 }
 

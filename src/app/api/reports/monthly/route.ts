@@ -1,9 +1,10 @@
-import ExcelJS from "exceljs";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { prisma } from "@/lib/prisma";
 import { withAuth, jsonOk, jsonError } from "@/lib/api";
 import { getMonthlyAttendanceSummary } from "@/lib/attendance";
+import { buildMonthlyAttendanceExport } from "@/lib/attendance-report";
+import { buildMonthlyAttendanceWorkbook } from "@/lib/attendance-excel";
 import { fullName } from "@/lib/utils";
 
 export async function GET(request: Request) {
@@ -17,9 +18,30 @@ export async function GET(request: Request) {
     const employeeId = searchParams.get("employeeId");
     const format = searchParams.get("format") || "json";
 
+    if (format === "excel") {
+      const data = await buildMonthlyAttendanceExport({
+        year,
+        month,
+        departmentId: departmentId ? Number(departmentId) : null,
+        employeeId: employeeId ? Number(employeeId) : null,
+      });
+      if (!data.summaries.length) {
+        return jsonError("No employees found for the selected filters", 404);
+      }
+      const workbook = await buildMonthlyAttendanceWorkbook(data);
+      const buffer = await workbook.xlsx.writeBuffer();
+      return new Response(buffer, {
+        headers: {
+          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="monthly-report-${year}-${String(month).padStart(2, "0")}.xlsx"`,
+        },
+      });
+    }
+
     const employees = await prisma.employee.findMany({
       where: {
         deletedAt: null,
+        employmentStatus: "ACTIVE",
         ...(employeeId ? { id: Number(employeeId) } : {}),
         ...(departmentId ? { departmentId: Number(departmentId) } : {}),
       },
@@ -38,35 +60,6 @@ export async function GET(request: Request) {
         month,
         year,
         ...summary,
-      });
-    }
-
-    if (format === "excel") {
-      const workbook = new ExcelJS.Workbook();
-      const sheet = workbook.addWorksheet("Monthly Report");
-      sheet.columns = [
-        { header: "Employee ID", key: "employeeId", width: 14 },
-        { header: "Name", key: "employeeName", width: 22 },
-        { header: "Department", key: "department", width: 18 },
-        { header: "Designation", key: "designation", width: 18 },
-        { header: "Working Days", key: "totalWorkingDays", width: 14 },
-        { header: "Present", key: "presentDays", width: 10 },
-        { header: "Absent", key: "absentDays", width: 10 },
-        { header: "Half Days", key: "halfDays", width: 10 },
-        { header: "Paid Leaves", key: "paidLeaves", width: 12 },
-        { header: "Unpaid Leaves", key: "unpaidLeaves", width: 12 },
-        { header: "Holidays", key: "holidays", width: 10 },
-        { header: "Late", key: "lateArrivals", width: 10 },
-        { header: "Hours", key: "totalWorkingHours", width: 10 },
-        { header: "Attendance %", key: "attendancePercentage", width: 14 },
-      ];
-      rows.forEach((r) => sheet.addRow(r));
-      const buffer = await workbook.xlsx.writeBuffer();
-      return new Response(buffer, {
-        headers: {
-          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="monthly-report-${year}-${month}.xlsx"`,
-        },
       });
     }
 

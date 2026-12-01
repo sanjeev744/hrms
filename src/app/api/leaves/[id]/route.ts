@@ -173,7 +173,7 @@ export async function PATCH(request: Request, ctx: Ctx) {
 
         const days = eachDayOfInterval({ start: leave.startDate, end: leave.endDate });
         for (const day of days) {
-          const info = await isHolidayOrWeeklyOff(day);
+          const info = await isHolidayOrWeeklyOff(day, leave.employeeId);
           if (info.weeklyOff || info.holiday) continue;
           const date = toDateOnly(day);
           await tx.attendance.upsert({

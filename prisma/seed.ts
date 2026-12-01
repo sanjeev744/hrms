@@ -187,7 +187,7 @@ async function main() {
     { name: "Casual Leave", code: "CL", annualAllocation: 12, isPaid: true, carryForward: false },
     { name: "Medical Leave", code: "ML", annualAllocation: 4, isPaid: true, carryForward: false },
     { name: "Sandwich Leave", code: "SWL", annualAllocation: 4, isPaid: true, carryForward: false },
-    { name: "Sick Leave", code: "SL", annualAllocation: 10, isPaid: true, carryForward: false },
+    { name: "Sick Leave", code: "SK", annualAllocation: 10, isPaid: true, carryForward: false },
     { name: "Earned Leave", code: "EL", annualAllocation: 15, isPaid: true, carryForward: true, maxCarryForward: 5 },
     { name: "Unpaid Leave", code: "UL", annualAllocation: 0, isPaid: false, carryForward: false },
     { name: "Compensatory Leave", code: "COFF", annualAllocation: 0, isPaid: true, carryForward: false },

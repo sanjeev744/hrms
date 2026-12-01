@@ -220,7 +220,8 @@ export async function evaluateSandwichLeave(
   startDate: Date,
   endDate: Date,
   dayType: "FULL_DAY" | "HALF_DAY" | "SHORT_LEAVE",
-  rules?: LeavePolicyRules
+  rules?: LeavePolicyRules,
+  employeeId?: number | null
 ): Promise<SandwichEvaluation> {
   const policyRules = rules || (await getPolicyRules());
   if (!policyRules.sandwich.enabled || dayType !== "FULL_DAY") {
@@ -234,7 +235,14 @@ export async function evaluateSandwichLeave(
     };
   }
 
-  const settings = await getCompanySettings();
+  const { loadSaturdayScheduleContext, resolveEmployeeWeeklyOff } = await import(
+    "./saturday-schedule"
+  );
+  const scheduleCtx = await loadSaturdayScheduleContext(
+    employeeId ? [employeeId] : [],
+    startDate,
+    endDate
+  );
   const holidays = await prisma.holiday.findMany({
     where: {
       date: { gte: toDateOnly(startDate), lte: toDateOnly(endDate) },
@@ -251,7 +259,7 @@ export async function evaluateSandwichLeave(
 
   for (const day of days) {
     const key = day.toISOString().slice(0, 10);
-    const weeklyOff = isWeeklyOffDay(day, settings);
+    const weeklyOff = resolveEmployeeWeeklyOff(day, employeeId, scheduleCtx).isWeeklyOff;
     const holiday = holidaySet.has(key);
 
     if (weeklyOff) {

@@ -46,12 +46,12 @@ export async function POST(request: Request) {
 
     const now = new Date();
     const today = toDateOnly(now);
-    const dayInfo = await isHolidayOrWeeklyOff(now);
+    const dayInfo = await isHolidayOrWeeklyOff(now, user.employeeId);
     if (dayInfo.holiday) {
       return jsonError(`Today is a holiday (${dayInfo.holidayName})`, 400);
     }
     if (dayInfo.weeklyOff) {
-      return jsonError("Today is a weekly off", 400);
+      return jsonError("Today is a week off", 400);
     }
 
     let attendance = await prisma.attendance.findUnique({

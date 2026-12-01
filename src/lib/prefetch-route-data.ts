@@ -18,7 +18,7 @@ const ROUTE_API_WARMUP: Record<string, Array<{ url: string; ttl: number }>> = {
     {
       url: (() => {
         const now = new Date();
-        return `/api/attendance?view=monthly&month=${now.getMonth() + 1}&year=${now.getFullYear()}&pageSize=100&lite=1`;
+        return `/api/attendance?view=monthly&month=${now.getMonth() + 1}&year=${now.getFullYear()}&pageSize=5000&lite=1`;
       })(),
       ttl: LIST_CACHE_TTL_MS,
     },
@@ -26,6 +26,24 @@ const ROUTE_API_WARMUP: Record<string, Array<{ url: string; ttl: number }>> = {
   "/leaves": [
     { url: "/api/leaves?", ttl: LIST_CACHE_TTL_MS },
     { url: "/api/leaves/types", ttl: REF_CACHE_TTL_MS },
+  ],
+  "/saturday-schedule": [
+    {
+      url: (() => {
+        const now = new Date();
+        return `/api/saturday-schedule?view=assignments&month=${now.getMonth() + 1}&year=${now.getFullYear()}`;
+      })(),
+      ttl: LIST_CACHE_TTL_MS,
+    },
+  ],
+  "/calendar": [
+    {
+      url: (() => {
+        const now = new Date();
+        return `/api/saturday-schedule?view=calendar&month=${now.getMonth() + 1}&year=${now.getFullYear()}`;
+      })(),
+      ttl: LIST_CACHE_TTL_MS,
+    },
   ],
   "/payroll": [
     {

@@ -1,9 +1,12 @@
 import { AttendanceStatus, Prisma } from "@prisma/client";
-import { differenceInMinutes, format, startOfMonth, endOfMonth, eachDayOfInterval } from "date-fns";
+import { differenceInMinutes, startOfMonth, endOfMonth, eachDayOfInterval } from "date-fns";
 import { prisma } from "./prisma";
 import { getCompanySettings } from "./settings";
-import { toDateOnly } from "./utils";
-import { isWeeklyOffDay } from "./working-days";
+import { toDateOnly, toDateKey } from "./utils";
+import {
+  loadSaturdayScheduleContext,
+  resolveEmployeeWeeklyOff,
+} from "./saturday-schedule";
 
 export function parseTimeOnDate(date: Date, hhmm: string) {
   const [h, m] = hhmm.split(":").map(Number);
@@ -38,50 +41,77 @@ export async function determineLateAndEarly(checkIn?: Date | null, checkOut?: Da
   return { isLate, isEarlyDeparture, settings };
 }
 
-export async function isHolidayOrWeeklyOff(date: Date) {
-  const settings = await getCompanySettings();
-  const weeklyOff = isWeeklyOffDay(date, settings);
-
+export async function isHolidayOrWeeklyOff(date: Date, employeeId?: number | null) {
   const holiday = await prisma.holiday.findFirst({
     where: { date: toDateOnly(date) },
   });
 
+  const ctx = await loadSaturdayScheduleContext(employeeId ? [employeeId] : [], date, date);
+  const weekly = resolveEmployeeWeeklyOff(date, employeeId, ctx);
+
   return {
-    weeklyOff,
+    weeklyOff: weekly.isWeeklyOff,
     holiday: !!holiday,
     holidayName: holiday?.name,
+    saturdayGroup: weekly.group,
+    saturdayOverridden: weekly.overridden,
   };
+}
+
+function leaveDayValue(dayType: "FULL_DAY" | "HALF_DAY" | "SHORT_LEAVE") {
+  if (dayType === "HALF_DAY") return 0.5;
+  if (dayType === "SHORT_LEAVE") return 0;
+  return 1;
+}
+
+function leaveCoversDay(
+  leave: { startDate: Date; endDate: Date },
+  dayKey: string
+) {
+  const start = toDateKey(leave.startDate);
+  const end = toDateKey(leave.endDate);
+  return dayKey >= start && dayKey <= end;
 }
 
 export async function getMonthlyAttendanceSummary(employeeId: number, year: number, month: number) {
   const start = startOfMonth(new Date(year, month - 1, 1));
   const end = endOfMonth(start);
-  const settings = await getCompanySettings();
   const days = eachDayOfInterval({ start, end });
+  const rangeStart = toDateOnly(start);
+  const rangeEnd = toDateOnly(end);
 
-  const [records, leaves, holidays] = await Promise.all([
+  const [records, leaves, holidays, shortLeaves, scheduleCtx] = await Promise.all([
     prisma.attendance.findMany({
       where: {
         employeeId,
-        date: { gte: toDateOnly(start), lte: toDateOnly(end) },
+        date: { gte: rangeStart, lte: rangeEnd },
       },
     }),
     prisma.leaveRequest.findMany({
       where: {
         employeeId,
         status: "APPROVED",
-        startDate: { lte: toDateOnly(end) },
-        endDate: { gte: toDateOnly(start) },
+        startDate: { lte: rangeEnd },
+        endDate: { gte: rangeStart },
       },
       include: { leaveType: true },
     }),
     prisma.holiday.findMany({
-      where: { date: { gte: toDateOnly(start), lte: toDateOnly(end) } },
+      where: { date: { gte: rangeStart, lte: rangeEnd } },
     }),
+    prisma.shortLeaveRecord.findMany({
+      where: {
+        employeeId,
+        status: { in: ["APPROVED", "AUTO"] },
+        date: { gte: rangeStart, lte: rangeEnd },
+      },
+    }),
+    loadSaturdayScheduleContext([employeeId], start, end),
   ]);
 
-  const holidayDates = new Set(holidays.map((h) => format(h.date, "yyyy-MM-dd")));
-  const attendanceMap = new Map(records.map((r) => [format(r.date, "yyyy-MM-dd"), r]));
+  const holidayDates = new Set(holidays.map((h) => toDateKey(h.date)));
+  const attendanceMap = new Map(records.map((r) => [toDateKey(r.date), r]));
+  const shortLeaveDates = new Set(shortLeaves.map((s) => toDateKey(s.date)));
 
   let workingDays = 0;
   let presentDays = 0;
@@ -99,8 +129,8 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
   let totalWorkingHours = 0;
 
   for (const day of days) {
-    const key = format(day, "yyyy-MM-dd");
-    const isWeeklyOff = isWeeklyOffDay(day, settings);
+    const key = toDateKey(day);
+    const isWeeklyOff = resolveEmployeeWeeklyOff(day, employeeId, scheduleCtx).isWeeklyOff;
     const isHoliday = holidayDates.has(key);
 
     if (isWeeklyOff) {
@@ -113,34 +143,77 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
     }
 
     workingDays += 1;
-    const leave = leaves.find((l) => day >= l.startDate && day <= l.endDate);
-    if (leave) {
-      approvedLeaves += 1;
-      if (leave.leaveType.isPaid) paidLeaves += 1;
-      else unpaidLeaves += 1;
+
+    // Prefer full/half leave over short when multiple overlap
+    const dayLeaves = leaves.filter((l) => leaveCoversDay(l, key));
+    const leave =
+      dayLeaves.find((l) => l.dayType === "FULL_DAY") ||
+      dayLeaves.find((l) => l.dayType === "HALF_DAY") ||
+      dayLeaves.find((l) => l.dayType === "SHORT_LEAVE") ||
+      dayLeaves[0];
+
+    if (leave && leave.dayType !== "SHORT_LEAVE") {
+      const value = leaveDayValue(leave.dayType);
+      approvedLeaves += value;
+      if (leave.leaveType.isPaid) paidLeaves += value;
+      else unpaidLeaves += value;
+
+      if (leave.dayType === "HALF_DAY") {
+        const record = attendanceMap.get(key);
+        if (record && record.status !== "ABSENT" && record.status !== "ON_LEAVE") {
+          halfDays += 0.5;
+          if (record.isLate || record.status === "LATE") lateArrivals += 1;
+          if (record.isEarlyDeparture) earlyDepartures += 1;
+          if (record.totalHours) totalWorkingHours += Number(record.totalHours);
+        }
+      }
       continue;
     }
 
     const record = attendanceMap.get(key);
+    const hasShortLeave =
+      shortLeaveDates.has(key) ||
+      record?.status === "SHORT_LEAVE" ||
+      leave?.dayType === "SHORT_LEAVE";
+
+    if (hasShortLeave) {
+      shortLeaveDays += 1;
+      if (!record || record.status === "ABSENT") {
+        // Approved short leave without usable attendance still counts as present short day
+        presentDays += 1;
+      } else {
+        presentDays += 1;
+        if (record.isLate || record.status === "LATE") lateArrivals += 1;
+        if (record.isEarlyDeparture) earlyDepartures += 1;
+        if (record.totalHours) totalWorkingHours += Number(record.totalHours);
+      }
+      continue;
+    }
+
     if (!record || record.status === "ABSENT") {
       absentDays += 1;
       continue;
     }
+
+    if (record.status === "ON_LEAVE") {
+      // Orphan ON_LEAVE without LeaveRequest — treat as paid leave, never as present
+      approvedLeaves += 1;
+      paidLeaves += 1;
+      continue;
+    }
+
     if (record.status === "WORK_FROM_HOME") {
       wfhDays += 1;
       presentDays += 1;
       if (record.totalHours) totalWorkingHours += Number(record.totalHours);
       continue;
     }
-    if (record.status === "SHORT_LEAVE") {
-      shortLeaveDays += 1;
+
+    if (record.status === "HALF_DAY") {
+      halfDays += 1;
+    } else {
       presentDays += 1;
-      if (record.isLate) lateArrivals += 1;
-      if (record.totalHours) totalWorkingHours += Number(record.totalHours);
-      continue;
     }
-    if (record.status === "HALF_DAY") halfDays += 1;
-    else presentDays += 1;
     if (record.isLate || record.status === "LATE") lateArrivals += 1;
     if (record.isEarlyDeparture) earlyDepartures += 1;
     if (record.totalHours) totalWorkingHours += Number(record.totalHours);
@@ -154,12 +227,12 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
   return {
     totalCalendarDays: days.length,
     totalWorkingDays: workingDays,
-    presentDays,
-    absentDays,
-    halfDays,
-    approvedLeaves,
-    paidLeaves,
-    unpaidLeaves,
+    presentDays: Number(presentDays.toFixed(2)),
+    absentDays: Number(absentDays.toFixed(2)),
+    halfDays: Number(halfDays.toFixed(2)),
+    approvedLeaves: Number(approvedLeaves.toFixed(2)),
+    paidLeaves: Number(paidLeaves.toFixed(2)),
+    unpaidLeaves: Number(unpaidLeaves.toFixed(2)),
     holidays: holidaysCount,
     weeklyOffs,
     lateArrivals,

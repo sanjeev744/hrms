@@ -15,7 +15,17 @@ const manualSchema = z
     checkIn: z.string().optional().nullable(),
     checkOut: z.string().optional().nullable(),
     status: z
-      .enum(["PRESENT", "ABSENT", "HALF_DAY", "LATE", "ON_LEAVE", "HOLIDAY", "WEEKLY_OFF"])
+      .enum([
+        "PRESENT",
+        "ABSENT",
+        "HALF_DAY",
+        "LATE",
+        "ON_LEAVE",
+        "SHORT_LEAVE",
+        "WORK_FROM_HOME",
+        "HOLIDAY",
+        "WEEKLY_OFF",
+      ])
       .optional(),
     notes: z.string().optional().nullable(),
     reason: z.string().min(1, "Reason is required for manual adjustments"),
@@ -36,9 +46,15 @@ export async function GET(request: Request) {
     const departmentId = searchParams.get("departmentId");
     const status = searchParams.get("status");
     const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
-    const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get("pageSize") || "50", 10)));
     const lite =
       searchParams.get("lite") === "1" || searchParams.get("lite") === "true";
+    // Monthly list must return the full month; daily list stays paginated.
+    const pageSizeMax = view === "monthly" ? 5000 : 100;
+    const defaultSize = view === "monthly" ? 5000 : 50;
+    const pageSize = Math.min(
+      pageSizeMax,
+      Math.max(1, parseInt(searchParams.get("pageSize") || String(defaultSize), 10))
+    );
 
     const where: Prisma.AttendanceWhereInput = {};
 
@@ -64,35 +80,56 @@ export async function GET(request: Request) {
       where.date = d;
     }
 
-    const [total, items] = await Promise.all([
-      prisma.attendance.count({ where }),
-      prisma.attendance.findMany({
-        where,
-        include: {
-          employee: {
-            select: {
-              id: true,
-              employeeCode: true,
-              firstName: true,
-              lastName: true,
-              department: { select: { id: true, name: true } },
-            },
-          },
-          ...(lite
-            ? {}
-            : {
-                adjustments: {
-                  orderBy: { createdAt: "desc" as const },
-                  take: 5,
-                  include: { adjustedBy: { select: { id: true, email: true } } },
-                },
-              }),
+    const include = {
+      employee: {
+        select: {
+          id: true,
+          employeeCode: true,
+          firstName: true,
+          lastName: true,
+          department: { select: { id: true, name: true } },
         },
-        orderBy: [{ date: "desc" }, { id: "desc" }],
+      },
+      ...(lite
+        ? {}
+        : {
+            adjustments: {
+              orderBy: { createdAt: "desc" as const },
+              take: 5,
+              include: { adjustedBy: { select: { id: true, email: true } } },
+            },
+          }),
+    };
+
+    const total = await prisma.attendance.count({ where });
+
+    if (view === "monthly") {
+      // Return the complete month in date order (paginate only if > 5000 rows).
+      const items = await prisma.attendance.findMany({
+        where,
+        include,
+        orderBy: [{ date: "desc" }, { employeeId: "asc" }, { id: "desc" }],
         skip: (page - 1) * pageSize,
         take: pageSize,
-      }),
-    ]);
+      });
+      return jsonOk({
+        items,
+        pagination: {
+          page,
+          pageSize,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / pageSize)),
+        },
+      });
+    }
+
+    const items = await prisma.attendance.findMany({
+      where,
+      include,
+      orderBy: [{ date: "desc" }, { id: "desc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    });
 
     return jsonOk({
       items,

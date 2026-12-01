@@ -3,8 +3,8 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { CalendarDays, Plus } from "lucide-react";
-import { fetchJson, peekCachedJson, ApiError } from "@/lib/api-client";
+import { CalendarDays, FileSpreadsheet, Plus } from "lucide-react";
+import { fetchBlob, fetchJson, peekCachedJson, ApiError } from "@/lib/api-client";
 import { LIST_CACHE_TTL_MS, REF_CACHE_TTL_MS } from "@/lib/client-cache";
 import { useSession } from "@/hooks/use-session";
 import { dateInputValue, formatDate, formatHoursHHMM, fullName, toDateKey } from "@/lib/utils";
@@ -19,6 +19,15 @@ import { Modal } from "@/components/ui/modal";
 import { Select } from "@/components/ui/select";
 import { PageLoader } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 const WorkTracker = dynamic(
   () => import("@/components/activity/work-tracker").then((m) => m.WorkTracker),
@@ -35,13 +44,22 @@ type AttendanceRow = {
   employee?: { id: number; firstName: string; lastName: string; employeeCode: string };
 };
 
-type EmployeeOption = { id: number; firstName: string; lastName: string; employeeCode: string };
+type EmployeeOption = {
+  id: number;
+  firstName: string;
+  lastName: string;
+  employeeCode: string;
+  departmentId?: number | null;
+};
+
+type DepartmentOption = { id: number; name: string };
 
 export default function AttendancePage() {
   const { user } = useSession();
   const isHr = user?.role === "SUPER_ADMIN" || user?.role === "HR_MANAGER";
   const today = dateInputValue(new Date());
   const monthStart = dateInputValue(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+  const now = new Date();
 
   const [from, setFrom] = useState(monthStart);
   const [to, setTo] = useState(today);
@@ -49,9 +67,17 @@ export default function AttendancePage() {
   const [status, setStatus] = useState("");
   const [items, setItems] = useState<AttendanceRow[]>([]);
   const [employees, setEmployees] = useState<EmployeeOption[]>([]);
+  const [departments, setDepartments] = useState<DepartmentOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportMonth, setExportMonth] = useState(String(now.getMonth() + 1));
+  const [exportYear, setExportYear] = useState(String(now.getFullYear()));
+  const [exportDepartmentId, setExportDepartmentId] = useState("");
+  const [exportEmployeeId, setExportEmployeeId] = useState("");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [employeeSearch, setEmployeeSearch] = useState("");
@@ -91,19 +117,28 @@ export default function AttendancePage() {
     const [fromYear, fromMonth] = fromKey.split("-").map(Number);
     const [toYear, toMonth] = toKey.split("-").map(Number);
 
-    const monthsToFetch: Array<{ year: number; month: number }> = [
-      { year: fromYear, month: fromMonth },
-    ];
-    if (toYear !== fromYear || toMonth !== fromMonth) {
-      monthsToFetch.push({ year: toYear, month: toMonth });
+    // Include every month in the selected From–To range (not only endpoints).
+    const monthsToFetch: Array<{ year: number; month: number }> = [];
+    let y = fromYear;
+    let m = fromMonth;
+    while (y < toYear || (y === toYear && m <= toMonth)) {
+      monthsToFetch.push({ year: y, month: m });
+      m += 1;
+      if (m > 12) {
+        m = 1;
+        y += 1;
+      }
+      // Safety: avoid runaway loops on bad input
+      if (monthsToFetch.length > 36) break;
     }
 
-    const buildUrl = (year: number, month: number) => {
+    const buildUrl = (year: number, month: number, page = 1) => {
       const params = new URLSearchParams({
         view: "monthly",
         month: String(month),
         year: String(year),
-        pageSize: "100",
+        page: String(page),
+        pageSize: "5000",
         lite: "1",
       });
       if (employeeId) params.set("employeeId", employeeId);
@@ -111,7 +146,28 @@ export default function AttendancePage() {
       return `/api/attendance?${params}`;
     };
 
-    type AttPayload = { items?: AttendanceRow[]; attendance?: AttendanceRow[] };
+    type AttPayload = {
+      items?: AttendanceRow[];
+      attendance?: AttendanceRow[];
+      pagination?: { page: number; pageSize: number; total: number; totalPages: number };
+    };
+
+    async function fetchMonthAll(year: number, month: number) {
+      const firstUrl = buildUrl(year, month, 1);
+      const first = await fetchJson<AttPayload>(firstUrl, { cacheTtlMs: LIST_CACHE_TTL_MS });
+      const rows = [...(first.items || first.attendance || [])];
+      const totalPages = first.pagination?.totalPages || 1;
+      if (totalPages > 1) {
+        for (let page = 2; page <= totalPages; page++) {
+          const next = await fetchJson<AttPayload>(buildUrl(year, month, page), {
+            cacheTtlMs: LIST_CACHE_TTL_MS,
+          });
+          rows.push(...(next.items || next.attendance || []));
+        }
+      }
+      return rows;
+    }
+
     const applyList = (rows: AttendanceRow[]) => {
       const seen = new Set<number>();
       const list = rows.filter((row) => {
@@ -119,16 +175,24 @@ export default function AttendancePage() {
         seen.add(row.id);
         return true;
       });
-      setItems(
-        list.filter((row) => {
+      const filtered = list
+        .filter((row) => {
           const key = toDateKey(row.date);
           return key >= fromKey && key <= toKey;
         })
-      );
+        .sort((a, b) => {
+          const da = toDateKey(a.date);
+          const db = toDateKey(b.date);
+          if (da !== db) return da > db ? -1 : 1;
+          const ca = a.employee?.employeeCode || "";
+          const cb = b.employee?.employeeCode || "";
+          return ca.localeCompare(cb);
+        });
+      setItems(filtered);
     };
 
     const peeked = monthsToFetch.flatMap(({ year, month }) => {
-      const cached = peekCachedJson<AttPayload>(buildUrl(year, month));
+      const cached = peekCachedJson<AttPayload>(buildUrl(year, month, 1));
       return cached ? cached.items || cached.attendance || [] : [];
     });
     if (peeked.length) {
@@ -141,12 +205,7 @@ export default function AttendancePage() {
 
     try {
       const lists = await Promise.all(
-        monthsToFetch.map(async ({ year, month }) => {
-          const data = await fetchJson<AttPayload>(buildUrl(year, month), {
-            cacheTtlMs: LIST_CACHE_TTL_MS,
-          });
-          return data.items || data.attendance || [];
-        })
+        monthsToFetch.map(({ year, month }) => fetchMonthAll(year, month))
       );
       applyList(lists.flat());
     } catch (err) {
@@ -166,16 +225,65 @@ export default function AttendancePage() {
     if (!isHr) return;
     (async () => {
       try {
-        const data = await fetchJson<{ items?: EmployeeOption[]; employees?: EmployeeOption[] }>(
-          "/api/employees?lite=1&pageSize=200&status=ACTIVE",
-          { cacheTtlMs: REF_CACHE_TTL_MS }
-        );
-        setEmployees(data.items || data.employees || []);
+        const [empData, deptData] = await Promise.all([
+          fetchJson<{ items?: EmployeeOption[]; employees?: EmployeeOption[] }>(
+            "/api/employees?lite=1&pageSize=200&status=ACTIVE",
+            { cacheTtlMs: REF_CACHE_TTL_MS }
+          ),
+          fetchJson<DepartmentOption[] | { items?: DepartmentOption[] }>("/api/departments", {
+            cacheTtlMs: REF_CACHE_TTL_MS,
+          }),
+        ]);
+        setEmployees(empData.items || empData.employees || []);
+        setDepartments(Array.isArray(deptData) ? deptData : deptData.items || []);
       } catch {
         /* optional */
       }
     })();
   }, [isHr]);
+
+  const exportEmployees = useMemo(() => {
+    if (!exportDepartmentId) return employees;
+    const deptId = Number(exportDepartmentId);
+    return employees.filter((emp) => emp.departmentId === deptId);
+  }, [employees, exportDepartmentId]);
+
+  const exportYears = useMemo(() => {
+    const currentYear = new Date().getFullYear();
+    return Array.from({ length: 6 }, (_, i) => String(currentYear - i));
+  }, []);
+
+  function openExportModal() {
+    setExportError(null);
+    setExportMonth(String(now.getMonth() + 1));
+    setExportYear(String(now.getFullYear()));
+    setExportDepartmentId("");
+    setExportEmployeeId(employeeId || "");
+    setExportOpen(true);
+  }
+
+  async function exportMonthlyReport() {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const params = new URLSearchParams({
+        month: exportMonth,
+        year: exportYear,
+      });
+      if (exportDepartmentId) params.set("departmentId", exportDepartmentId);
+      if (exportEmployeeId) params.set("employeeId", exportEmployeeId);
+      const blob = await fetchBlob(`/api/attendance/export?${params}`);
+      downloadBlob(
+        blob,
+        `attendance-matrix-${exportYear}-${exportMonth.padStart(2, "0")}.xlsx`
+      );
+      setExportOpen(false);
+    } catch (err) {
+      setExportError(err instanceof ApiError ? err.message : "Export failed");
+    } finally {
+      setExporting(false);
+    }
+  }
 
   const summary = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -286,6 +394,10 @@ export default function AttendancePage() {
               <Link href="/activity-monitoring">
                 <Button variant="secondary">Activity Monitoring</Button>
               </Link>
+              <Button variant="secondary" onClick={openExportModal}>
+                <FileSpreadsheet className="h-4 w-4" />
+                Export to Excel
+              </Button>
               <Button onClick={openMarkModal}>
                 <Plus className="h-4 w-4" />
                 Mark attendance
@@ -326,13 +438,21 @@ export default function AttendancePage() {
               <Label>Status</Label>
               <Select value={status} onChange={(e) => setStatus(e.target.value)}>
                 <option value="">All</option>
-                {["PRESENT", "ABSENT", "HALF_DAY", "LATE", "ON_LEAVE", "HOLIDAY", "WEEKLY_OFF"].map(
-                  (s) => (
-                    <option key={s} value={s}>
-                      {formatStatusLabel(s)}
-                    </option>
-                  )
-                )}
+                {[
+                  "PRESENT",
+                  "ABSENT",
+                  "HALF_DAY",
+                  "LATE",
+                  "ON_LEAVE",
+                  "SHORT_LEAVE",
+                  "WORK_FROM_HOME",
+                  "HOLIDAY",
+                  "WEEKLY_OFF",
+                ].map((s) => (
+                  <option key={s} value={s}>
+                    {formatStatusLabel(s)}
+                  </option>
+                ))}
               </Select>
             </div>
           </div>
@@ -342,7 +462,8 @@ export default function AttendancePage() {
         </CardHeader>
       </Card>
 
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="muted">{items.length} record{items.length === 1 ? "" : "s"}</Badge>
         {Object.entries(summary).map(([key, count]) => (
           <Badge key={key} variant={statusBadgeVariant(key)}>
             {formatStatusLabel(key)}: {count}
@@ -541,13 +662,21 @@ export default function AttendancePage() {
                 value={form.status}
                 onChange={(e) => setForm((f) => ({ ...f, status: e.target.value }))}
               >
-                {["PRESENT", "ABSENT", "HALF_DAY", "LATE", "ON_LEAVE", "HOLIDAY", "WEEKLY_OFF"].map(
-                  (s) => (
-                    <option key={s} value={s}>
-                      {formatStatusLabel(s)}
-                    </option>
-                  )
-                )}
+                {[
+                  "PRESENT",
+                  "ABSENT",
+                  "HALF_DAY",
+                  "LATE",
+                  "ON_LEAVE",
+                  "SHORT_LEAVE",
+                  "WORK_FROM_HOME",
+                  "HOLIDAY",
+                  "WEEKLY_OFF",
+                ].map((s) => (
+                  <option key={s} value={s}>
+                    {formatStatusLabel(s)}
+                  </option>
+                ))}
               </Select>
             </div>
             <div>
@@ -576,6 +705,99 @@ export default function AttendancePage() {
             />
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        title="Export monthly attendance"
+        description="Download a calendar matrix Excel — one row per employee with date columns and leave totals."
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setExportOpen(false)}>
+              Cancel
+            </Button>
+            <Button loading={exporting} onClick={() => void exportMonthlyReport()}>
+              <FileSpreadsheet className="h-4 w-4" />
+              Export to Excel
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {exportError ? <Alert variant="error">{exportError}</Alert> : null}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <Label>Month</Label>
+              <Select value={exportMonth} onChange={(e) => setExportMonth(e.target.value)}>
+                {[
+                  "January",
+                  "February",
+                  "March",
+                  "April",
+                  "May",
+                  "June",
+                  "July",
+                  "August",
+                  "September",
+                  "October",
+                  "November",
+                  "December",
+                ].map((label, idx) => (
+                  <option key={label} value={String(idx + 1)}>
+                    {label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <Label>Year</Label>
+              <Select value={exportYear} onChange={(e) => setExportYear(e.target.value)}>
+                {exportYears.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <Label>Department</Label>
+              <Select
+                value={exportDepartmentId}
+                onChange={(e) => {
+                  setExportDepartmentId(e.target.value);
+                  setExportEmployeeId("");
+                }}
+              >
+                <option value="">All departments</option>
+                {departments.map((dept) => (
+                  <option key={dept.id} value={dept.id}>
+                    {dept.name}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <Label>Employee</Label>
+              <Select
+                value={exportEmployeeId}
+                onChange={(e) => setExportEmployeeId(e.target.value)}
+              >
+                <option value="">All employees</option>
+                {exportEmployees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.employeeCode} — {fullName(emp.firstName, emp.lastName)}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+          <p className="text-xs text-slate-500">
+            Status codes: P, CL, ML, SL, HD, A, WO, PH, UL. Sundays, Group A/B alternate
+            Saturdays, overrides, and public holidays are applied per employee. Employee ID and
+            Name columns stay frozen.
+          </p>
+        </div>
       </Modal>
     </div>
   );

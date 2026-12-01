@@ -100,6 +100,7 @@ export async function GET(request: Request) {
             lastName: true,
             employeeCode: true,
             employmentStatus: true,
+            departmentId: true,
           },
           orderBy: [{ firstName: "asc" }, { lastName: "asc" }],
           skip: (page - 1) * pageSize,
@@ -114,6 +115,7 @@ export async function GET(request: Request) {
         employeeCode: e.employeeCode,
         status: e.employmentStatus,
         employmentStatus: e.employmentStatus,
+        departmentId: e.departmentId,
       }));
       return jsonOk({ items, total, page, pageSize });
     }

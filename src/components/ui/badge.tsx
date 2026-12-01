@@ -35,7 +35,11 @@ export function statusBadgeVariant(status?: string | null): BadgeVariant {
   if (["PRESENT", "APPROVED", "ACTIVE", "SELECTED", "HIRED", "COMPLETED", "FINAL", "SHARED"].includes(s)) {
     return "success";
   }
-  if (["PENDING", "LATE", "HALF_DAY", "SCREENING", "SHORTLISTED", "INTERVIEW_SCHEDULED"].includes(s)) {
+  if (
+    ["PENDING", "LATE", "HALF_DAY", "SHORT_LEAVE", "SCREENING", "SHORTLISTED", "INTERVIEW_SCHEDULED"].includes(
+      s
+    )
+  ) {
     return "warning";
   }
   if (["ABSENT", "REJECTED", "CANCELLED", "TERMINATED", "INACTIVE", "RESIGNED"].includes(s)) {
@@ -49,6 +53,11 @@ export function statusBadgeVariant(status?: string | null): BadgeVariant {
 
 export function formatStatusLabel(status?: string | null) {
   if (!status) return "—";
+  const key = status.toUpperCase();
+  if (key === "HOLIDAY") return "Public Holiday";
+  if (key === "WORK_FROM_HOME") return "Work From Home";
+  if (key === "WEEKLY_OFF") return "Week Off";
+  if (key === "SHORT_LEAVE") return "Short Leave";
   return status
     .toLowerCase()
     .split("_")

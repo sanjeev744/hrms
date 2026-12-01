@@ -110,15 +110,27 @@ async function upsertLeaveTypes() {
     console.log(`Leave type upserted: ${lt.code}`);
   }
 
-  // Keep Sick Leave (SL) as alias type; do not remove existing balances
-  const sick = await prisma.leaveType.findUnique({ where: { code: "SL" } });
+  // Sick Leave uses SK (not SL) — SL is reserved for Short Leave in attendance matrix
+  const sickLegacy = await prisma.leaveType.findUnique({ where: { code: "SL" } });
+  if (sickLegacy && /sick/i.test(sickLegacy.name)) {
+    await prisma.leaveType.update({
+      where: { id: sickLegacy.id },
+      data: {
+        code: "SK",
+        description:
+          sickLegacy.description ||
+          "Sick Leave (code SK; prefer Medical Leave ML for company policy)",
+      },
+    });
+  }
+  const sick = await prisma.leaveType.findUnique({ where: { code: "SK" } });
   if (sick) {
     await prisma.leaveType.update({
       where: { id: sick.id },
       data: {
         description:
           sick.description ||
-          "Legacy Sick Leave — prefer Medical Leave (ML) for company policy",
+          "Sick Leave (code SK; prefer Medical Leave ML for company policy)",
       },
     });
   }

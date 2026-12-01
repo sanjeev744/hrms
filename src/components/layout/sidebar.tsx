@@ -26,6 +26,7 @@ import {
   Package,
   MonitorSmartphone,
   Network,
+  CalendarRange,
 } from "lucide-react";
 import { cn, roleLabel } from "@/lib/utils";
 import type { SessionUser } from "@/lib/session-options";
@@ -81,6 +82,18 @@ const NAV_ITEMS: NavItem[] = [
     href: "/leaves",
     label: "Leaves",
     icon: CalendarDays,
+    roles: ["SUPER_ADMIN", "HR_MANAGER", "EMPLOYEE"],
+  },
+  {
+    href: "/saturday-schedule",
+    label: "Saturday Schedule",
+    icon: CalendarRange,
+    roles: ["SUPER_ADMIN", "HR_MANAGER"],
+  },
+  {
+    href: "/calendar",
+    label: "My Calendar",
+    icon: CalendarRange,
     roles: ["SUPER_ADMIN", "HR_MANAGER", "EMPLOYEE"],
   },
   {

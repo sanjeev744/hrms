@@ -119,8 +119,14 @@ export async function POST(request: Request) {
     const leaveYearKey = getLeaveYearKey(startDate);
     const year = getLeaveYearStartYear(leaveYearKey);
 
-    const totalDays = await countWorkingLeaveDays(startDate, endDate, dayType);
-    const sandwich = await evaluateSandwichLeave(startDate, endDate, dayType, rules);
+    const totalDays = await countWorkingLeaveDays(startDate, endDate, dayType, user.employeeId);
+    const sandwich = await evaluateSandwichLeave(
+      startDate,
+      endDate,
+      dayType,
+      rules,
+      user.employeeId
+    );
 
     let noticeDays: number | null = null;
     let noticeCompliant = true;
