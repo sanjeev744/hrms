@@ -257,6 +257,7 @@ export async function buildMonthlyAttendanceMatrix(options: {
         record?.status === "SHORT_LEAVE" ||
         leave?.dayType === "SHORT_LEAVE";
 
+      // Approved leave always paid (overrides imported ABSENT)
       if (leave && leave.dayType !== "SHORT_LEAVE") {
         if (leave.dayType === "HALF_DAY") {
           dayCodes.push("HD");
@@ -264,22 +265,16 @@ export async function buildMonthlyAttendanceMatrix(options: {
           totalLeaveDays += 0.5;
           if (isCasualLeave(leave.leaveType.code, leave.leaveType.name)) totalCasualLeaves += 0.5;
           if (isMedicalLeave(leave.leaveType.code, leave.leaveType.name)) totalMedicalLeaves += 0.5;
-          if (isUnpaidLeave(leave.leaveType.code, leave.leaveType.name, leave.leaveType.isPaid)) {
-            totalUnpaidLeaves += 0.5;
-          }
           continue;
         }
 
-        const code = leaveMatrixCode(
-          leave.leaveType.code,
-          leave.leaveType.name,
-          leave.leaveType.isPaid
-        );
-        dayCodes.push(code);
+        // Approved leave is paid — never code as UL
+        const code = leaveMatrixCode(leave.leaveType.code, leave.leaveType.name, true);
+        const paidCode = code === "UL" ? "L" : code;
+        dayCodes.push(paidCode);
         totalLeaveDays += 1;
-        if (code === "CL") totalCasualLeaves += 1;
-        if (code === "ML") totalMedicalLeaves += 1;
-        if (code === "UL") totalUnpaidLeaves += 1;
+        if (paidCode === "CL") totalCasualLeaves += 1;
+        if (paidCode === "ML") totalMedicalLeaves += 1;
         continue;
       }
 
@@ -289,22 +284,23 @@ export async function buildMonthlyAttendanceMatrix(options: {
         continue;
       }
 
+      if (record?.status === "ON_LEAVE") {
+        dayCodes.push("CL");
+        totalCasualLeaves += 1;
+        totalLeaveDays += 1;
+        continue;
+      }
+
+      // Import/manual ABSENT or missing punch on a working day = unpaid
       if (!record || record.status === "ABSENT") {
         dayCodes.push("A");
+        totalUnpaidLeaves += 1;
         continue;
       }
 
       if (record.status === "HALF_DAY") {
         dayCodes.push("HD");
         totalHalfDays += 0.5;
-        continue;
-      }
-
-      if (record.status === "ON_LEAVE") {
-        // Orphan ON_LEAVE without LeaveRequest
-        dayCodes.push("UL");
-        totalUnpaidLeaves += 1;
-        totalLeaveDays += 1;
         continue;
       }
 

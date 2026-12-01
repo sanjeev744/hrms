@@ -180,13 +180,30 @@ export async function buildMonthlyAttendanceExport(options: {
     : [[], [], [], await loadSaturdayScheduleContext([], start, end)];
 
   const attendanceByEmp = new Map<number, Map<string, (typeof attendanceRows)[number]>>();
+  const companyAttendanceDates = new Set<string>();
+  const companyWorkingDates = new Set<string>();
   for (const row of attendanceRows) {
+    const key = toDateKey(row.date);
+    companyAttendanceDates.add(key);
+    if (row.status === "HOLIDAY" && !holidayMap.has(key)) {
+      holidayMap.set(key, "Public Holiday");
+    }
+    if (
+      row.status === "PRESENT" ||
+      row.status === "LATE" ||
+      row.status === "HALF_DAY" ||
+      row.status === "WORK_FROM_HOME" ||
+      row.status === "SHORT_LEAVE" ||
+      row.status === "ABSENT"
+    ) {
+      companyWorkingDates.add(key);
+    }
     let map = attendanceByEmp.get(row.employeeId);
     if (!map) {
       map = new Map();
       attendanceByEmp.set(row.employeeId, map);
     }
-    map.set(toDateKey(row.date), row);
+    map.set(key, row);
   }
 
   const leavesByEmp = new Map<number, typeof leaveRequests>();
@@ -296,6 +313,24 @@ export async function buildMonthlyAttendanceExport(options: {
         continue;
       }
 
+      // Future dates: not absent and not payable yet
+      if (key > toDateKey(new Date())) {
+        daily.push({
+          employeeId: emp.employeeCode,
+          employeeName: empName,
+          department: dept,
+          date: key,
+          dayName: format(day, "EEEE"),
+          checkIn: "—",
+          checkOut: "—",
+          workingHours: "—",
+          overtimeHours: "—",
+          status: "—",
+          remarks: "Future date",
+        });
+        continue;
+      }
+
       workingDays += 1;
 
       // Approved leave takes precedence — avoid double absence deduction
@@ -308,12 +343,12 @@ export async function buildMonthlyAttendanceExport(options: {
         } else if (leave.dayType === "HALF_DAY") {
           halfDayLeaves += 0.5;
           totalLeaves += 0.5;
-          if (leave.leaveType.isPaid) paidLeaves += 0.5;
-          else unpaidLeaves += 0.5;
+          // Approved leave is always paid
+          paidLeaves += 0.5;
           if (isCasualLeave(leave.leaveType.code, leave.leaveType.name)) casualLeaves += 0.5;
           if (isMedicalLeave(leave.leaveType.code, leave.leaveType.name)) medicalLeaves += 0.5;
 
-          // Other half may be present via attendance
+          // Other half: punched = half present; else unpaid absence
           if (record && record.status !== "ABSENT" && record.status !== "ON_LEAVE") {
             halfDays += 1;
             if (record.isLate || record.status === "LATE") lateArrivals += 1;
@@ -323,11 +358,13 @@ export async function buildMonthlyAttendanceExport(options: {
               totalWorkingHours += hrs;
               overtimeHours += Math.max(0, hrs - stdHours / 2);
             }
+          } else {
+            absentDays += 0.5;
           }
         } else {
           totalLeaves += dayValue;
-          if (leave.leaveType.isPaid) paidLeaves += dayValue;
-          else unpaidLeaves += dayValue;
+          // Approved leave is always paid (overrides imported ABSENT)
+          paidLeaves += dayValue;
           if (isCasualLeave(leave.leaveType.code, leave.leaveType.name)) casualLeaves += dayValue;
           if (isMedicalLeave(leave.leaveType.code, leave.leaveType.name)) medicalLeaves += dayValue;
         }
@@ -359,6 +396,102 @@ export async function buildMonthlyAttendanceExport(options: {
 
       const hasShortLeave = shortSet.has(key) || record?.status === "SHORT_LEAVE";
 
+      if (record?.status === "HOLIDAY") {
+        publicHolidays += 1;
+        workingDays -= 1;
+        daily.push({
+          employeeId: emp.employeeCode,
+          employeeName: empName,
+          department: dept,
+          date: key,
+          dayName: format(day, "EEEE"),
+          checkIn: "—",
+          checkOut: "—",
+          workingHours: "—",
+          overtimeHours: "—",
+          status: "HOLIDAY",
+          remarks: record.notes || "",
+        });
+        continue;
+      }
+
+      if (record?.status === "WEEKLY_OFF") {
+        weeklyOffs += 1;
+        workingDays -= 1;
+        daily.push({
+          employeeId: emp.employeeCode,
+          employeeName: empName,
+          department: dept,
+          date: key,
+          dayName: format(day, "EEEE"),
+          checkIn: "—",
+          checkOut: "—",
+          workingHours: "—",
+          overtimeHours: "—",
+          status: "WEEKLY OFF",
+          remarks: record.notes || "",
+        });
+        continue;
+      }
+
+      if (!record && !companyAttendanceDates.has(key)) {
+        publicHolidays += 1;
+        workingDays -= 1;
+        daily.push({
+          employeeId: emp.employeeCode,
+          employeeName: empName,
+          department: dept,
+          date: key,
+          dayName: format(day, "EEEE"),
+          checkIn: "—",
+          checkOut: "—",
+          workingHours: "—",
+          overtimeHours: "—",
+          status: "HOLIDAY",
+          remarks: "Company off (no attendance logged)",
+        });
+        continue;
+      }
+
+      if (!record && !companyWorkingDates.has(key)) {
+        publicHolidays += 1;
+        workingDays -= 1;
+        daily.push({
+          employeeId: emp.employeeCode,
+          employeeName: empName,
+          department: dept,
+          date: key,
+          dayName: format(day, "EEEE"),
+          checkIn: "—",
+          checkOut: "—",
+          workingHours: "—",
+          overtimeHours: "—",
+          status: "HOLIDAY",
+          remarks: "Company off",
+        });
+        continue;
+      }
+
+      if (record?.status === "ON_LEAVE") {
+        totalLeaves += 1;
+        paidLeaves += 1;
+        daily.push({
+          employeeId: emp.employeeCode,
+          employeeName: empName,
+          department: dept,
+          date: key,
+          dayName: format(day, "EEEE"),
+          checkIn: "—",
+          checkOut: "—",
+          workingHours: "—",
+          overtimeHours: "—",
+          status: "ON LEAVE (paid)",
+          remarks: record.notes || "",
+        });
+        continue;
+      }
+
+      // Import/manual ABSENT or missing punch on a working day = unpaid
       if (!record || record.status === "ABSENT") {
         if (hasShortLeave) shortLeaveDays += 1;
         absentDays += 1;
@@ -397,10 +530,6 @@ export async function buildMonthlyAttendanceExport(options: {
       } else if (record.status === "HALF_DAY") {
         halfDays += 1;
         halfDayLeaves += 0.5;
-      } else if (record.status === "ON_LEAVE") {
-        // Orphan ON_LEAVE without LeaveRequest — treat as paid leave day to avoid absence double-hit
-        totalLeaves += 1;
-        paidLeaves += 1;
       } else {
         presentDays += 1;
       }

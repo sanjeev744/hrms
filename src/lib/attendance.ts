@@ -80,38 +80,66 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
   const rangeStart = toDateOnly(start);
   const rangeEnd = toDateOnly(end);
 
-  const [records, leaves, holidays, shortLeaves, scheduleCtx] = await Promise.all([
-    prisma.attendance.findMany({
-      where: {
-        employeeId,
-        date: { gte: rangeStart, lte: rangeEnd },
-      },
-    }),
-    prisma.leaveRequest.findMany({
-      where: {
-        employeeId,
-        status: "APPROVED",
-        startDate: { lte: rangeEnd },
-        endDate: { gte: rangeStart },
-      },
-      include: { leaveType: true },
-    }),
-    prisma.holiday.findMany({
-      where: { date: { gte: rangeStart, lte: rangeEnd } },
-    }),
-    prisma.shortLeaveRecord.findMany({
-      where: {
-        employeeId,
-        status: { in: ["APPROVED", "AUTO"] },
-        date: { gte: rangeStart, lte: rangeEnd },
-      },
-    }),
-    loadSaturdayScheduleContext([employeeId], start, end),
-  ]);
+  const [records, leaves, holidays, shortLeaves, scheduleCtx, monthAttendanceRows] =
+    await Promise.all([
+      prisma.attendance.findMany({
+        where: {
+          employeeId,
+          date: { gte: rangeStart, lte: rangeEnd },
+        },
+      }),
+      prisma.leaveRequest.findMany({
+        where: {
+          employeeId,
+          status: "APPROVED",
+          startDate: { lte: rangeEnd },
+          endDate: { gte: rangeStart },
+        },
+        include: { leaveType: true },
+      }),
+      prisma.holiday.findMany({
+        where: { date: { gte: rangeStart, lte: rangeEnd } },
+      }),
+      prisma.shortLeaveRecord.findMany({
+        where: {
+          employeeId,
+          status: { in: ["APPROVED", "AUTO"] },
+          date: { gte: rangeStart, lte: rangeEnd },
+        },
+      }),
+      loadSaturdayScheduleContext([employeeId], start, end),
+      // Company-wide marks for holiday/off detection and "did anyone work?" checks
+      prisma.attendance.findMany({
+        where: { date: { gte: rangeStart, lte: rangeEnd } },
+        select: { date: true, status: true },
+      }),
+    ]);
 
   const holidayDates = new Set(holidays.map((h) => toDateKey(h.date)));
+  const companyAttendanceDates = new Set<string>();
+  const companyHolidayDates = new Set<string>();
+  const companyWorkingDates = new Set<string>(); // someone present/half/wfh/late/absent
+  for (const row of monthAttendanceRows) {
+    const key = toDateKey(row.date);
+    companyAttendanceDates.add(key);
+    if (row.status === "HOLIDAY") companyHolidayDates.add(key);
+    if (
+      row.status === "PRESENT" ||
+      row.status === "LATE" ||
+      row.status === "HALF_DAY" ||
+      row.status === "WORK_FROM_HOME" ||
+      row.status === "SHORT_LEAVE" ||
+      row.status === "ABSENT"
+    ) {
+      companyWorkingDates.add(key);
+    }
+  }
+  // Attendance-marked public holidays apply company-wide
+  for (const key of companyHolidayDates) holidayDates.add(key);
+
   const attendanceMap = new Map(records.map((r) => [toDateKey(r.date), r]));
   const shortLeaveDates = new Set(shortLeaves.map((s) => toDateKey(s.date)));
+  const todayKey = toDateKey(new Date());
 
   let workingDays = 0;
   let presentDays = 0;
@@ -142,6 +170,11 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
       continue;
     }
 
+    // Future dates are not LOP and not payable yet (payroll usually runs after month end)
+    if (key > todayKey) {
+      continue;
+    }
+
     workingDays += 1;
 
     // Prefer full/half leave over short when multiple overlap
@@ -152,19 +185,22 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
       dayLeaves.find((l) => l.dayType === "SHORT_LEAVE") ||
       dayLeaves[0];
 
+    // Approved leave always wins over imported/manual ABSENT and is paid
     if (leave && leave.dayType !== "SHORT_LEAVE") {
       const value = leaveDayValue(leave.dayType);
       approvedLeaves += value;
-      if (leave.leaveType.isPaid) paidLeaves += value;
-      else unpaidLeaves += value;
+      paidLeaves += value;
 
       if (leave.dayType === "HALF_DAY") {
         const record = attendanceMap.get(key);
+        // Other half: present/half if punched; otherwise unpaid half-day absence
         if (record && record.status !== "ABSENT" && record.status !== "ON_LEAVE") {
           halfDays += 0.5;
           if (record.isLate || record.status === "LATE") lateArrivals += 1;
           if (record.isEarlyDeparture) earlyDepartures += 1;
           if (record.totalHours) totalWorkingHours += Number(record.totalHours);
+        } else {
+          absentDays += 0.5;
         }
       }
       continue;
@@ -190,13 +226,47 @@ export async function getMonthlyAttendanceSummary(employeeId: number, year: numb
       continue;
     }
 
+    // Attendance-marked holiday / week-off (even if not in holiday master / schedule)
+    if (record?.status === "HOLIDAY") {
+      holidaysCount += 1;
+      workingDays -= 1;
+      continue;
+    }
+    if (record?.status === "WEEKLY_OFF") {
+      weeklyOffs += 1;
+      workingDays -= 1;
+      continue;
+    }
+
+    // No row for anyone that day → company off (not individual LOP)
+    if (!record && !companyAttendanceDates.has(key)) {
+      holidaysCount += 1;
+      workingDays -= 1;
+      continue;
+    }
+
+    // Company public holiday day but this employee has no row yet → paid holiday, not LOP
+    if (!record && holidayDates.has(key)) {
+      holidaysCount += 1;
+      workingDays -= 1;
+      continue;
+    }
+
+    // Missing punch on a day where nobody worked (only holiday/off/leave marks) → not LOP
+    if (!record && !companyWorkingDates.has(key)) {
+      holidaysCount += 1;
+      workingDays -= 1;
+      continue;
+    }
+
+    // Explicit ABSENT (import/manual) or missing punch on a working day = unpaid LOP
     if (!record || record.status === "ABSENT") {
       absentDays += 1;
       continue;
     }
 
     if (record.status === "ON_LEAVE") {
-      // Orphan ON_LEAVE without LeaveRequest — treat as paid leave, never as present
+      // Marked on leave (import/matrix/approval) → paid leave
       approvedLeaves += 1;
       paidLeaves += 1;
       continue;

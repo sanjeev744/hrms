@@ -30,9 +30,13 @@ type PayrollRow = {
   status: string;
   paymentStatus: string;
   presentDays: string | number;
+  paidLeaveDays?: string | number;
   unpaidLeaveDays: string | number;
   absentDays: string | number;
   halfDays: string | number;
+  payableDays?: string | number;
+  perDaySalary?: string | number;
+  salaryDivisor?: string | number;
   employee: {
     id: number;
     employeeCode: string;
@@ -294,10 +298,11 @@ export default function PayrollPage() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Employee</TableHead>
-                    <TableHead>Present / Unpaid / Absent</TableHead>
+                    <TableHead>Present / Paid leave / Absent</TableHead>
+                    <TableHead>Payable days</TableHead>
                     <TableHead>Gross</TableHead>
                     <TableHead>Deductions</TableHead>
-                    <TableHead>Net</TableHead>
+                    <TableHead>Net payout</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead>Actions</TableHead>
                   </TableRow>
@@ -318,7 +323,13 @@ export default function PayrollPage() {
                         </div>
                       </TableCell>
                       <TableCell className="text-sm">
-                        {Number(p.presentDays)} / {Number(p.unpaidLeaveDays)} / {Number(p.absentDays)}
+                        {Number(p.presentDays)} / {Number(p.paidLeaveDays ?? 0)} /{" "}
+                        {Number(p.absentDays)}
+                      </TableCell>
+                      <TableCell className="text-sm font-medium">
+                        {Number(p.payableDays ?? 0).toLocaleString("en-IN", {
+                          maximumFractionDigits: 2,
+                        })}
                       </TableCell>
                       <TableCell>₹{Number(p.grossSalary).toLocaleString("en-IN")}</TableCell>
                       <TableCell>
@@ -391,7 +402,31 @@ export default function PayrollPage() {
       >
         {detail ? (
           <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-4 text-sm">
+            <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6 text-sm">
+              <div>
+                <div className="text-muted-foreground">Present / Paid leave / Absent</div>
+                <div className="font-semibold">
+                  {Number(detail.presentDays ?? 0)} / {Number(detail.paidLeaveDays ?? 0)} /{" "}
+                  {Number(detail.absentDays ?? 0)}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Payable days</div>
+                <div className="font-semibold">
+                  {Number(detail.payableDays ?? 0).toLocaleString("en-IN", {
+                    maximumFractionDigits: 2,
+                  })}
+                  <span className="ml-1 text-xs font-normal text-muted-foreground">
+                    / {Number(detail.salaryDivisor ?? 30)}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Per day</div>
+                <div className="font-semibold">
+                  ₹{Number(detail.perDaySalary ?? 0).toLocaleString("en-IN")}
+                </div>
+              </div>
               <div>
                 <div className="text-muted-foreground">Gross</div>
                 <div className="font-semibold">₹{Number(detail.grossSalary).toLocaleString("en-IN")}</div>
@@ -403,13 +438,7 @@ export default function PayrollPage() {
                 </div>
               </div>
               <div>
-                <div className="text-muted-foreground">Other deductions</div>
-                <div className="font-semibold">
-                  ₹{Number(detail.otherDeductions).toLocaleString("en-IN")}
-                </div>
-              </div>
-              <div>
-                <div className="text-muted-foreground">Net</div>
+                <div className="text-muted-foreground">Net payout</div>
                 <div className="font-semibold text-primary">
                   ₹{Number(detail.netSalary).toLocaleString("en-IN")}
                 </div>

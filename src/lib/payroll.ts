@@ -79,7 +79,8 @@ export async function getActiveSalaryForPeriod(employeeId: number, year: number,
       status: "ACTIVE",
       effectiveFrom: { lte: periodEnd },
     },
-    orderBy: { effectiveFrom: "desc" },
+    // Prefer latest effective date; break ties with newest row id
+    orderBy: [{ effectiveFrom: "desc" }, { id: "desc" }],
   });
 }
 
@@ -181,24 +182,40 @@ export async function calculateEmployeePayroll(
   const basic = money(salary.basicSalary);
   const hra = money(salary.hra);
   const otherAllowances = money(salary.otherAllowances);
-  const divisor = resolveSalaryDivisor(settings, summary);
-  const perDay = money(gross / divisor);
+  const divisor = Math.max(1, resolveSalaryDivisor(settings, summary));
+  // Keep more precision for day-rate math; round only on displayed money lines
+  const perDayExact = gross / divisor;
+  const perDay = money(perDayExact);
 
-  // Avoid double deduction: unpaid leave days already exclude attendance days marked ON_LEAVE
-  // Absences are only days without paid leave. Half days deducted at factor.
   const unpaidLeaveDays = summary.unpaidLeaves;
   const absentDays = summary.absentDays;
   const halfDays = summary.halfDays;
   const paidLeaveDays = summary.paidLeaves;
   const presentDays = summary.presentDays;
 
-  const payableDays = money(
-    presentDays +
+  // Unique WFH days (approved records ∪ attendance WFH status)
+  const wfhDateSet = new Set(wfhRecords.map((r) => r.date.toISOString().slice(0, 10)));
+  const wfhDays = Math.max(wfhDateSet.size, summary.wfhDays || 0);
+  const wfhPayPercent = Math.min(100, Math.max(0, settings.wfh_salary_percent ?? 50));
+  const wfhPayFactor = wfhPayPercent / 100;
+  const wfhDeductionFactor = 1 - wfhPayFactor;
+
+  // presentDays includes WFH as full present — pay only configured WFH %
+  const presentExcludingWfh = Math.max(0, presentDays - wfhDays);
+
+  let payableDays = money(
+    presentExcludingWfh +
+      wfhDays * wfhPayFactor +
       paidLeaveDays +
       halfDays * (1 - settings.half_day_deduction_factor) +
       (settings.holidays_are_paid ? summary.holidays : 0) +
       (settings.weekly_offs_are_paid ? summary.weeklyOffs : 0)
   );
+
+  // FIXED_30 (and similar): payable days cannot exceed salary divisor
+  if (settings.salary_divisor_type === "FIXED_30") {
+    payableDays = money(Math.min(divisor, payableDays));
+  }
 
   const earnings: CalculatedPayroll["earnings"] = [
     { category: "BASIC", label: "Basic Salary", amount: basic },
@@ -211,42 +228,53 @@ export async function calculateEmployeePayroll(
 
   const deductions: CalculatedPayroll["deductions"] = [];
 
+  // Itemized LOP components (amounts use exact per-day rate, rounded per line)
   if (unpaidLeaveDays > 0) {
     deductions.push({
       category: "UNPAID_LEAVE",
       label: "Unpaid Leave",
-      amount: money(unpaidLeaveDays * perDay),
+      amount: money(unpaidLeaveDays * perDayExact),
       reason: `${unpaidLeaveDays} unpaid leave day(s)`,
     });
   }
   if (absentDays > 0) {
     deductions.push({
       category: "ABSENCE",
-      label: "Absent Days",
-      amount: money(absentDays * perDay),
-      reason: `${absentDays} absent day(s)`,
+      label: "Absent Days (unpaid)",
+      amount: money(absentDays * perDayExact),
+      reason: `${absentDays} day(s) without approved leave (import/manual absent or no punch)`,
     });
   }
   if (halfDays > 0 && settings.half_day_deduction_factor > 0) {
     deductions.push({
       category: "HALF_DAY",
       label: "Half Day Deduction",
-      amount: money(halfDays * perDay * settings.half_day_deduction_factor),
+      amount: money(halfDays * perDayExact * settings.half_day_deduction_factor),
       reason: `${halfDays} half day(s) @ ${settings.half_day_deduction_factor * 100}%`,
     });
   }
-
-  // WFH: pay configured % of per-day salary (default 50% → deduct remaining %).
-  // WFH days are counted as present in attendance summary so they are not double-counted as absences.
-  const wfhDays = wfhRecords.length || summary.wfhDays || 0;
-  const wfhPayPercent = Math.min(100, Math.max(0, settings.wfh_salary_percent ?? 50));
-  const wfhDeductionFactor = (100 - wfhPayPercent) / 100;
   if (wfhDays > 0 && wfhDeductionFactor > 0) {
     deductions.push({
       category: "WORK_FROM_HOME",
       label: "Work From Home Deduction",
-      amount: money(wfhDays * perDay * wfhDeductionFactor),
-      reason: `${wfhDays} WFH day(s) @ ${wfhPayPercent}% salary paid (${wfhDeductionFactor * 100}% deducted)`,
+      amount: money(wfhDays * perDayExact * wfhDeductionFactor),
+      reason: `${wfhDays} WFH day(s) @ ${wfhPayPercent}% salary paid (${money(wfhDeductionFactor * 100)}% deducted)`,
+    });
+  }
+  if (!settings.holidays_are_paid && summary.holidays > 0) {
+    deductions.push({
+      category: "UNPAID_LEAVE",
+      label: "Unpaid Public Holiday",
+      amount: money(summary.holidays * perDayExact),
+      reason: `${summary.holidays} public holiday(s) unpaid per policy`,
+    });
+  }
+  if (!settings.weekly_offs_are_paid && summary.weeklyOffs > 0) {
+    deductions.push({
+      category: "UNPAID_LEAVE",
+      label: "Unpaid Week Off",
+      amount: money(summary.weeklyOffs * perDayExact),
+      reason: `${summary.weeklyOffs} week off day(s) unpaid per policy`,
     });
   }
 
@@ -302,9 +330,9 @@ export async function calculateEmployeePayroll(
     }
   }
 
-  // Statutory deductions — only when enabled and using configured rates (not arbitrary)
+  // Statutory deductions
   if (settings.pf_enabled && settings.pf_employee_percent > 0) {
-    const pfBase = Math.min(basic, 15000); // common wage ceiling practice; configurable later
+    const pfBase = Math.min(basic, 15000);
     deductions.push({
       category: "PROVIDENT_FUND",
       label: "Provident Fund",
@@ -352,26 +380,57 @@ export async function calculateEmployeePayroll(
     "SHORT_LEAVE",
   ]);
 
-  const attendanceDeductions = money(
-    deductions.filter((d) => attendanceCategories.has(d.category)).reduce((s, d) => s + d.amount, 0)
-  );
   const bonusEarnings = money(
     earnings
       .filter((e) => !["BASIC", "HRA", "ALLOWANCE"].includes(e.category))
       .reduce((s, d) => s + d.amount, 0)
+  );
+
+  // Authoritative attendance pay from payable days (avoids per-line rounding drift)
+  const attendancePay = money((gross * payableDays) / divisor);
+  const lopAmount = money(Math.max(0, gross - attendancePay));
+
+  // Reconcile itemized LOP lines to exact lopAmount so net matches payable-days payout
+  const penaltyCategories = new Set(["LATE_PENALTY", "EARLY_DEPARTURE"]);
+  const lopLines = deductions.filter(
+    (d) => attendanceCategories.has(d.category) && !penaltyCategories.has(d.category)
+  );
+  const itemizedLop = money(lopLines.reduce((s, d) => s + d.amount, 0));
+  if (lopLines.length && Math.abs(itemizedLop - lopAmount) >= 0.01) {
+    const drift = money(lopAmount - itemizedLop);
+    // Adjust the largest LOP line so totals reconcile
+    const primary = [...lopLines].sort((a, b) => b.amount - a.amount)[0];
+    primary.amount = money(Math.max(0, primary.amount + drift));
+  } else if (!lopLines.length && lopAmount > 0) {
+    deductions.unshift({
+      category: "ABSENCE",
+      label: "Loss of Pay",
+      amount: lopAmount,
+      reason: `${money(divisor - payableDays)} unpaid day(s) vs divisor ${divisor}`,
+    });
+  }
+
+  const attendanceDeductions = money(
+    deductions.filter((d) => attendanceCategories.has(d.category)).reduce((s, d) => s + d.amount, 0)
   );
   const otherDeductions = money(
     deductions.filter((d) => !attendanceCategories.has(d.category)).reduce((s, d) => s + d.amount, 0)
   );
   const totalEarnings = money(gross + bonusEarnings);
   const totalDeductions = money(attendanceDeductions + otherDeductions);
+  // After LOP reconciliation: Net = Gross + Bonuses − Attendance Deductions − Other Deductions
+  // which equals (Gross × Payable ÷ Divisor) + Bonuses − Penalties − Other Deductions
   const netSalary = money(Math.max(0, totalEarnings - totalDeductions));
 
   const snapshot = {
     settings,
     summary,
     wfhDays,
-    formula: "Net = Gross + Bonuses − Attendance Deductions − Other Deductions",
+    wfhPayPercent,
+    attendancePay,
+    lopAmount,
+    formula:
+      "Approved leave = paid; ABSENT/import/no approved leave = unpaid LOP. Payable = present(excl. WFH) + WFH×% + approved leave + half×(1−factor) + paid holidays/week-offs; Net = (Gross × Payable ÷ Divisor) + Bonuses − Penalties − Other Deductions",
     calculatedAt: new Date().toISOString(),
   };
 
